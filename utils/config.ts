@@ -68,6 +68,7 @@ export const promocode = {
 
 export const bookTicketApi = {
   POST_DATA: `${URL}/webiste/bookticket/bookTicket`,
+  RAZORPAY_VERIFY: `${URL}/webiste/bookticket/payment/razorpay/verify`,
 };
 
 export const homepageSearch = {

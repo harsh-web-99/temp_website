@@ -31,6 +31,111 @@ import toast, { Toaster } from "react-hot-toast";
 import { getWhatsAppBookingLink } from "@/lib/whatsapp-booking";
 
 // ──────────────────────────────────────────────────────────────────────────────
+// Razorpay Checkout
+// ──────────────────────────────────────────────────────────────────────────────
+declare global {
+  interface Window {
+    Razorpay?: any;
+  }
+}
+
+const loadRazorpayScript = (): Promise<boolean> =>
+  new Promise((resolve) => {
+    if (typeof window === "undefined") return resolve(false);
+    if (window.Razorpay) return resolve(true);
+    const script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.onload = () => resolve(true);
+    script.onerror = () => resolve(false);
+    document.body.appendChild(script);
+  });
+
+// Opens the Razorpay Checkout popup for an order created by the backend.
+// The payment is only treated as successful after the backend verifies the signature;
+// if the customer pays but closes the tab, the backend webhook still confirms the booking.
+const openRazorpayCheckout = async (order: {
+  keyId: string;
+  orderId: string;
+  amount: number;
+  currency: string;
+  name: string;
+  description: string;
+  prefill?: { name?: string; email?: string; contact?: string };
+  txnid?: string;
+}) => {
+  const origin = window.location.origin;
+  const goToFailure = (error: string, message: string) => {
+    const params = new URLSearchParams({
+      txnid: order.txnid || "",
+      error,
+      error_Message: message,
+    });
+    window.location.href = `${origin}/failure?${params.toString()}`;
+  };
+
+  const loaded = await loadRazorpayScript();
+  if (!loaded || !window.Razorpay) {
+    toast.error("Could not load the payment window. Please check your connection and try again.");
+    return;
+  }
+
+  let finished = false;
+
+  const checkout = new window.Razorpay({
+    key: order.keyId,
+    order_id: order.orderId,
+    amount: order.amount,
+    currency: order.currency,
+    name: order.name,
+    description: order.description,
+    prefill: order.prefill,
+    theme: { color: "#0F33D1" },
+    modal: {
+      // Closed without paying. If a UPI payment is still in flight, the webhook confirms it.
+      ondismiss: () => {
+        if (finished) return;
+        finished = true;
+        goToFailure("PAYMENT_CANCELLED", "Payment was cancelled. If any money was deducted, your booking will be confirmed by email shortly.");
+      },
+    },
+    handler: async (result: {
+      razorpay_order_id: string;
+      razorpay_payment_id: string;
+      razorpay_signature: string;
+    }) => {
+      finished = true;
+      toast.loading("Confirming your payment...");
+      try {
+        const verify = await axios.post(bookTicketApi.RAZORPAY_VERIFY, result);
+        const data = verify.data?.data;
+        toast.dismiss();
+        const params = new URLSearchParams({
+          Booking_id: data?.Booking_id || "",
+          txnid: data?.txnid || "",
+          amount: String(data?.amount ?? ""),
+          paymentmode: data?.paymentmode || "",
+        });
+        window.location.href = `${origin}/success?${params.toString()}`;
+      } catch (error: any) {
+        toast.dismiss();
+        goToFailure(
+          "PAYMENT_NOT_SUCCESSFUL",
+          error?.response?.data?.message ||
+            "We could not confirm your payment. If money was deducted, please contact support."
+        );
+      }
+    },
+  });
+
+  // A failed attempt is not final: the customer can retry inside the popup, so no redirect here
+  checkout.on("payment.failed", (response: any) => {
+    console.error("Razorpay payment attempt failed:", response?.error?.description);
+  });
+
+  checkout.open();
+};
+
+// ──────────────────────────────────────────────────────────────────────────────
 // Types & Interfaces
 // ──────────────────────────────────────────────────────────────────────────────
 interface EventDetails {
@@ -978,6 +1083,13 @@ export default function BookEventPage() {
               });
               window.location.href = `${window.location.origin}/success?${params.toString()}`;
             }
+            return;
+          }
+
+          // ── Paid booking → Razorpay Checkout ───────────────────────────────
+          // The backend returns an orderId when PAYMENT_GATEWAY=razorpay
+          if ((paymentData as any).orderId) {
+            await openRazorpayCheckout(paymentData as any);
             return;
           }
 
